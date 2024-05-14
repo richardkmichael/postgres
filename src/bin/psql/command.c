@@ -4287,6 +4287,9 @@ _align2string(enum printFormat in)
 		case PRINT_LATEX_LONGTABLE:
 			return "latex-longtable";
 			break;
+		case PRINT_MARKDOWN:
+			return "markdown";
+			break;
 		case PRINT_TROFF_MS:
 			return "troff-ms";
 			break;
@@ -4372,6 +4375,7 @@ do_pset(const char *param, const char *value, printQueryOpt *popt, bool quiet)
 			{"csv", PRINT_CSV},
 			{"html", PRINT_HTML},
 			{"latex", PRINT_LATEX},
+			{"markdown", PRINT_MARKDOWN},
 			{"troff-ms", PRINT_TROFF_MS},
 			{"unaligned", PRINT_UNALIGNED},
 			{"wrapped", PRINT_WRAPPED}
@@ -4411,7 +4415,7 @@ do_pset(const char *param, const char *value, printQueryOpt *popt, bool quiet)
 			}
 			else
 			{
-				pg_log_error("\\pset: allowed formats are aligned, asciidoc, csv, html, latex, latex-longtable, troff-ms, unaligned, wrapped");
+				pg_log_error("\\pset: allowed formats are aligned, asciidoc, csv, html, latex, latex-longtable, markdown, troff-ms, unaligned, wrapped");
 				return false;
 			}
 		}
