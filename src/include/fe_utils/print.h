@@ -41,14 +41,13 @@ enum printFormat
 	/* add your favourite output format here ... */
 };
 
-typedef struct printTextLineFormat
+typedef enum printTextLineWrap
 {
-	/* Line drawing characters to be used in various contexts */
-	const char *hrule;			/* horizontal line character */
-	const char *leftvrule;		/* left vertical line (+horizontal) */
-	const char *midvrule;		/* intra-column vertical line (+horizontal) */
-	const char *rightvrule;		/* right vertical line (+horizontal) */
-} printTextLineFormat;
+	/* Line wrapping conditions */
+	PRINT_LINE_WRAP_NONE,		/* No wrapping */
+	PRINT_LINE_WRAP_WRAP,		/* Wraparound due to overlength line */
+	PRINT_LINE_WRAP_NEWLINE		/* Newline in data */
+} printTextLineWrap;
 
 typedef enum printTextRule
 {
@@ -59,25 +58,14 @@ typedef enum printTextRule
 	PRINT_RULE_DATA				/* data line (hrule is unused here) */
 } printTextRule;
 
-typedef enum printTextLineWrap
+typedef struct printTextLineFormat
 {
-	/* Line wrapping conditions */
-	PRINT_LINE_WRAP_NONE,		/* No wrapping */
-	PRINT_LINE_WRAP_WRAP,		/* Wraparound due to overlength line */
-	PRINT_LINE_WRAP_NEWLINE		/* Newline in data */
-} printTextLineWrap;
-
-typedef enum printXheaderWidthType
-{
-	/* Expanded header line width variants */
-	PRINT_XHEADER_FULL,			/* do not truncate header line (this is the
-								 * default) */
-	PRINT_XHEADER_COLUMN,		/* only print header line above the first
-								 * column */
-	PRINT_XHEADER_PAGE,			/* header line must not be longer than
-								 * terminal width */
-	PRINT_XHEADER_EXACT_WIDTH,	/* explicitly specified width */
-} printXheaderWidthType;
+	/* Line drawing characters to be used in various contexts */
+	const char *hrule;			/* horizontal line character */
+	const char *leftvrule;		/* left vertical line (+horizontal) */
+	const char *midvrule;		/* intra-column vertical line (+horizontal) */
+	const char *rightvrule;		/* right vertical line (+horizontal) */
+} printTextLineFormat;
 
 typedef struct printTextFormat
 {
@@ -108,6 +96,18 @@ struct separator
 	char	   *separator;
 	bool		separator_zero;
 };
+
+typedef enum printXheaderWidthType
+{
+	/* Expanded header line width variants */
+	PRINT_XHEADER_FULL,			/* do not truncate header line (this is the
+								 * default) */
+	PRINT_XHEADER_COLUMN,		/* only print header line above the first
+								 * column */
+	PRINT_XHEADER_PAGE,			/* header line must not be longer than
+								 * terminal width */
+	PRINT_XHEADER_EXACT_WIDTH,	/* explicitly specified width */
+} printXheaderWidthType;
 
 typedef struct printTableOpt
 {
