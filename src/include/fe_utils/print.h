@@ -183,6 +183,7 @@ typedef struct printTableContent
 
 typedef struct printQueryOpt
 {
+  // FIXME: make `opt`, as above? or make above `topt`?
 	printTableOpt topt;			/* the options above */
 	char	   *nullPrint;		/* how to print null entities */
 	char	   *title;			/* override title */
