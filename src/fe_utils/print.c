@@ -611,6 +611,41 @@ print_unaligned_vertical(const printTableContent *cont, FILE *fout)
 /********************/
 
 
+/* draw markdown "line", with `:` column alignment indicators as necessary */
+static void
+_print_markdown_line(const unsigned int ncolumns, const unsigned int *widths,
+					 printTextRule pos,
+					 const printTextFormat *format,
+					 FILE *fout, const printTableContent *cont)
+{
+	const printTextLineFormat *lformat = &format->lrule[pos];
+	unsigned int i,
+				j;
+
+	// "|-"
+	fprintf(fout, "%s%s", lformat->leftvrule, lformat->hrule);
+
+	for (i = 0; i < ncolumns; i++)
+	{
+		for (j = 0; j < widths[i]; j++)
+			fputs(lformat->hrule, fout);
+
+		if (i < ncolumns - 1)
+		{
+			// ":|-" or "-|-"
+			fprintf(fout, "%s%s%s", (cont->aligns[i] == 'r') ? ":" : lformat->hrule,
+					lformat->midvrule, lformat->hrule);
+		}
+	}
+
+	// ":|" or "-|"
+	fprintf(fout, "%s%s", (cont->aligns[ncolumns - 1] == 'r') ? ":" : lformat->hrule,
+			lformat->rightvrule);
+
+	fputc('\n', fout);
+}
+
+
 /* draw "line" */
 static void
 _print_horizontal_line(const unsigned int ncolumns, const unsigned int *widths,
