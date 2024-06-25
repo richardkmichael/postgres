@@ -53,6 +53,29 @@ static char default_footer[100];
 static printTableFooter default_footer_cell = {default_footer, NULL};
 
 /* Line style control structures */
+
+// Copied from pg_ascii, minimally changed for Markdown.
+const printTextFormat pg_markdownformat =
+{
+	"markdown",
+	{
+		{"", "", "", ""},     // PRINT_RULE_TOP:    Markdown never has a top border, no rules needed
+		{"-", "|", "|", "|"}, // PRINT_RULE_MIDDLE: Markdown always uses |
+		{"", "", "", ""},     // PRINT_RULE_BOTTOM: Markdown never has a bottom border, no rules needed
+		{"", "|", "|", "|"}   // PRINT_RULE_DATA:   No change
+	},
+	"|",
+	"|",
+	"|",
+	" ",
+	"+",
+	" ",
+	"<br>", // Markdown uses HTML break, and is not multi-line
+	".",
+	".",
+	true
+};
+
 const printTextFormat pg_asciiformat =
 {
 	"ascii",
