@@ -1279,6 +1279,129 @@ cleanup:
 }
 
 
+// Accept a pointer to headers or cells, and return a pointer to a copy with
+// Markdown special characters escaped, and newline \n replaced with <br>.
+//
+// FIXME:
+//   Maybe the escaping should be done by field, like `csv_print_field()`?
+//     This would make printing aligned text harder, because widths of the
+//     escaped content won't be known ahead of time for max width and padding
+//     space calculations.
+//
+//   Maybe this should accept a single string, and then externalize the loop?
+static const char **
+_escape_markdown_specials(const char **originalContent)
+{
+	char **escapedContent = NULL;
+	int num_strings = 0;
+	size_t k = 0;
+
+	// Count the number of strings in the source array
+	while (originalContent[num_strings] != NULL) {
+		num_strings++;
+	}
+
+	// Allocate memory for the new array of string pointers
+	escapedContent = (char **)malloc((num_strings + 1) * sizeof(char *));
+	if (escapedContent == NULL) {
+		return NULL; // Failed to allocate memory
+	}
+
+	// Copy each original string into new, escaped, strings.
+	for (int i = 0; i < num_strings; i++) {
+		size_t str_len = strlen(originalContent[i]);
+		size_t new_str_len = str_len;
+
+		// For malloc, calculate the required length of the escaped string by
+		// traversing the original string and counting one extra (for the
+		// escaping-backslash) for each Markdown special character.  A special
+		// case is needed for a newline, because a single newline is "escaped"
+		// to four characters: <br>
+		for (size_t j = 0; j < str_len; j++) {
+			switch (originalContent[i][j]) {
+				case '\\':
+				case '`':
+				case '*':
+				case '_':
+				case '{':
+				case '}':
+				case '[':
+				case ']':
+				case '<':
+				case '>':
+				case '(':
+				case ')':
+				case '#':
+				case '+':
+				case '-':
+				case '.':
+				case '!':
+				case '|':
+					new_str_len++;
+					break;
+				case '\n': // FIXME: Does \r matter?
+					new_str_len += 3;
+					break;
+			}
+		}
+
+		escapedContent[i] = (char *)malloc((new_str_len + 1) * sizeof(char));
+		if (escapedContent[i] == NULL) {
+			// Memory allocation has failed part way through processing the
+			// strings, free previously allocated memory and return NULL.
+			for (int j = 0; j < i; j++) {
+				free(escapedContent[j]);
+			}
+			free(escapedContent);
+			return NULL;
+		}
+
+		// Copy the string content, escaping as required.
+		k = 0;
+		for (size_t j = 0; j < str_len; j++) {
+			switch (originalContent[i][j]) {
+				case '\n':
+					escapedContent[i][k++] = '<';
+					escapedContent[i][k++] = 'b';
+					escapedContent[i][k++] = 'r';
+					escapedContent[i][k++] = '>';
+					break;
+				case '\\':
+				case '`':
+				case '*':
+				case '_':
+				case '{':
+				case '}':
+				case '[':
+				case ']':
+				case '<':
+				case '>':
+				case '(':
+				case ')':
+				case '#':
+				case '+':
+				case '-':
+				case '.':
+				case '!':
+				case '|':
+					escapedContent[i][k++] = '\\';
+					escapedContent[i][k++] = originalContent[i][j];
+					break;
+				default:
+					escapedContent[i][k++] = originalContent[i][j];
+			}
+		}
+		escapedContent[i][k] = '\0';
+	}
+
+	// Set the last pointer to NULL to mark the end of the array
+	escapedContent[num_strings] = NULL;
+
+	// FIXME: Is this sane?  An immutable pointer is needed to satisfy existing code.
+	return (const char **)escapedContent;
+}
+
+
 static void
 print_aligned_vertical_line(const printTableOpt *topt,
 							unsigned long record,
