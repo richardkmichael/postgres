@@ -58,22 +58,22 @@ static printTableFooter default_footer_cell = {default_footer, NULL};
 const printTextFormat pg_markdownformat =
 {
 	"markdown",
-	{
+	{       // A printTextRule struct; itself is four printTextLineFormat structs, each: {hrule, leftvrule, midvrule, rightvrule}
 		{"", "", "", ""},     // PRINT_RULE_TOP:    Markdown never has a top border, no rules needed
 		{"-", "|", "|", "|"}, // PRINT_RULE_MIDDLE: Markdown always uses |
 		{"", "", "", ""},     // PRINT_RULE_BOTTOM: Markdown never has a bottom border, no rules needed
 		{"", "|", "|", "|"}   // PRINT_RULE_DATA:   No change
-	},
-	"|",
-	"|",
-	"|",
-	" ",
-	"+",
-	" ",
-	"<br>", // Markdown uses HTML break, and is not multi-line
-	".",
-	".",
-	true
+	},      // lrule
+	"|",    // midvrule_nl
+	"|",    // midvrule_wrap
+	"|",    // midvrule_blank
+	" ",    // header_nl_left
+	"+",    // header_nl_right
+	" ",    // nl_left
+	"<br>", // nl_right - Markdown uses HTML break, and is not multi-line
+	".",    // wrap_left
+	".",    // wrap_right
+	true    // wrap_right_border
 };
 
 const printTextFormat pg_asciiformat =
@@ -618,6 +618,7 @@ _print_markdown_line(const unsigned int ncolumns, const unsigned int *widths,
 					 const printTextFormat *format,
 					 FILE *fout, const printTableContent *cont)
 {
+	// FIXME: where it is used for markdown, this will be PRINT_RULE_MIDDLE
 	const printTextLineFormat *lformat = &format->lrule[pos];
 	unsigned int i,
 				j;
@@ -1401,6 +1402,509 @@ _escape_markdown_specials(const char **originalContent)
 	return (const char **)escapedContent;
 }
 
+
+/*
+ *	Print markdown boxes around cells.
+ *
+ *	A copy/paste of `print_aligned_text()` since we need most of it.  Just to get it working.
+ *
+ *	FIXME:
+ *	Needs lots of improvements:
+ *	 - remove opt_border testing, markdown is not border-configurable
+ *	 - remove field newline pointers and wrapping calculations, markdown is not linewrapped
+ *	 - review `pset columns` and pager invocation
+ *	   - no need to column wrap, but still want pager
+ *	 - do not allocate for headers if tuples only? (also true for existing code?)
+ */
+static void
+print_markdown_text(const printTableContent *cont, FILE *fout, bool is_pager)
+{
+	bool		opt_tuples_only = cont->opt->tuples_only;
+	int			encoding = cont->opt->encoding;
+	// FIXME:
+	//   markdown is somewhat `border=2`, but without not top or bottom.
+	//   hardcode 2 for now, to simplify some conditional output below.
+	unsigned short opt_border = 2;
+	const printTextFormat *format = get_line_style(cont->opt);
+	const printTextLineFormat *dformat = &format->lrule[PRINT_RULE_DATA];
+
+	unsigned int col_count = 0,
+				cell_count = 0;
+
+	unsigned int i,
+				j;
+
+	unsigned int *width_header,
+			   *max_width,
+			   *width_wrap,
+			   *width_average;
+	unsigned int *max_nl_lines, /* value split by newlines */
+			   *curr_nl_line,
+			   *max_bytes;
+	unsigned char **format_buf;
+	unsigned int width_total;
+	unsigned int total_header_width;
+	unsigned int extra_row_output_lines = 0;
+	unsigned int extra_output_lines = 0;
+
+	const char *const *ptr;
+
+	struct lineptr **col_lineptrs;	/* pointers to line pointer per column */
+
+	bool	   *header_done;	/* Have all header lines been output? */
+	int		   *bytes_output;	/* Bytes output for column value */
+	printTextLineWrap *wrap;	/* Wrap status for each column */
+	int			output_columns = 0; /* Width of interactive console */
+	bool		is_local_pager = false;
+
+	// Markdown specials in headers and cells must be escaped, so we'll need copies.
+	const char **headers = NULL,
+			   **cells = NULL;
+
+	cells = _escape_markdown_specials(cont->cells);
+	headers = _escape_markdown_specials(cont->headers);
+
+	if (cancel_pressed)
+		return;
+
+	if (cont->ncolumns > 0)
+	{
+		col_count = cont->ncolumns;
+		width_header = pg_malloc0(col_count * sizeof(*width_header));
+		width_average = pg_malloc0(col_count * sizeof(*width_average));
+		max_width = pg_malloc0(col_count * sizeof(*max_width));
+		width_wrap = pg_malloc0(col_count * sizeof(*width_wrap));
+		max_nl_lines = pg_malloc0(col_count * sizeof(*max_nl_lines));
+		curr_nl_line = pg_malloc0(col_count * sizeof(*curr_nl_line));
+		col_lineptrs = pg_malloc0(col_count * sizeof(*col_lineptrs));
+		max_bytes = pg_malloc0(col_count * sizeof(*max_bytes));
+		format_buf = pg_malloc0(col_count * sizeof(*format_buf));
+		header_done = pg_malloc0(col_count * sizeof(*header_done));
+		bytes_output = pg_malloc0(col_count * sizeof(*bytes_output));
+		wrap = pg_malloc0(col_count * sizeof(*wrap));
+	}
+	else
+	{
+		width_header = NULL;
+		width_average = NULL;
+		max_width = NULL;
+		width_wrap = NULL;
+		max_nl_lines = NULL;
+		curr_nl_line = NULL;
+		col_lineptrs = NULL;
+		max_bytes = NULL;
+		format_buf = NULL;
+		header_done = NULL;
+		bytes_output = NULL;
+		wrap = NULL;
+	}
+
+	/* scan all column headers, find maximum width and max max_nl_lines */
+	for (i = 0; i < col_count; i++)
+	{
+		int			width,
+					nl_lines,
+					bytes_required;
+
+		// FIXME: why allocate for headers if it's `tuples_only` ?
+		pg_wcssize((const unsigned char *) headers[i], strlen(headers[i]),
+				   encoding, &width, &nl_lines, &bytes_required);
+
+		if (width > max_width[i])
+			max_width[i] = width;
+		if (nl_lines > max_nl_lines[i])
+			max_nl_lines[i] = nl_lines;
+
+		if (bytes_required > max_bytes[i])
+			max_bytes[i] = bytes_required;
+
+		if (nl_lines > extra_row_output_lines)
+			extra_row_output_lines = nl_lines;
+
+		width_header[i] = width;
+	}
+	/* Add height of tallest header column */
+	// FIXME: why do anything with headers if it's `tuples_only` ?
+	extra_output_lines += extra_row_output_lines;
+	extra_row_output_lines = 0;
+
+	/* Scan all cells, find maximum width, compute cell_count */
+	for (i = 0, ptr = cells; *ptr; ptr++, i++, cell_count++)
+	{
+		int			width,
+					nl_lines,
+					bytes_required;
+
+		pg_wcssize((const unsigned char *) *ptr, strlen(*ptr), encoding,
+				   &width, &nl_lines, &bytes_required);
+
+		if (width > max_width[i % col_count])
+			max_width[i % col_count] = width;
+		if (nl_lines > max_nl_lines[i % col_count])
+			max_nl_lines[i % col_count] = nl_lines;
+		if (bytes_required > max_bytes[i % col_count])
+			max_bytes[i % col_count] = bytes_required;
+
+		width_average[i % col_count] += width;
+	}
+
+	/* If we have rows, compute average */
+	if (col_count != 0 && cell_count != 0)
+	{
+		int			rows = cell_count / col_count;
+
+		for (i = 0; i < col_count; i++)
+			width_average[i] /= rows;
+	}
+
+	width_total = col_count * 3 + 1;
+	// FIXME: again, if tuples only?
+	total_header_width = width_total;
+
+
+	for (i = 0; i < col_count; i++)
+	{
+		width_total += max_width[i];
+		total_header_width += width_header[i];
+	}
+
+	/*
+	 * At this point: max_width[] contains the max width of each column,
+	 * max_nl_lines[] contains the max number of lines in each column,
+	 * max_bytes[] contains the maximum storage space for formatting strings,
+	 * width_total contains the giant width sum.  Now we allocate some memory
+	 * for line pointers.
+	 */
+	for (i = 0; i < col_count; i++)
+	{
+		/* Add entry for ptr == NULL array termination */
+		col_lineptrs[i] = pg_malloc0((max_nl_lines[i] + 1) *
+									 sizeof(**col_lineptrs));
+
+		format_buf[i] = pg_malloc(max_bytes[i] + 1);
+
+		col_lineptrs[i]->ptr = format_buf[i];
+	}
+
+	/* Default word wrap to the full width, i.e. no word wrap */
+	for (i = 0; i < col_count; i++)
+		width_wrap[i] = max_width[i];
+
+	// FIXME:
+	//
+	//Investigate \pset columns -- markdown cannot be line-wrapped, so we can't wrap cells at
+	//column width.  However, we could not wrap but still use the pager for horizontal scrolling.
+	/*
+	 * Choose target output width: \pset columns, or $COLUMNS, or ioctl
+	 */
+	if (cont->opt->columns > 0)
+		output_columns = cont->opt->columns;
+	else if ((fout == stdout && isatty(fileno(stdout))) || is_pager)
+	{
+		if (cont->opt->env_columns > 0)
+			output_columns = cont->opt->env_columns;
+#ifdef TIOCGWINSZ
+		else
+		{
+			struct winsize screen_size;
+
+			if (ioctl(fileno(stdout), TIOCGWINSZ, &screen_size) != -1)
+				output_columns = screen_size.ws_col;
+		}
+#endif
+	}
+
+	/* If we wrapped beyond the display width, use the pager */
+	if (!is_pager && fout == stdout && output_columns > 0 &&
+		(output_columns < total_header_width || output_columns < width_total))
+	{
+		fout = PageOutput(INT_MAX, cont->opt);	/* force pager */
+		is_pager = is_local_pager = true;
+	}
+
+	/* Check if newlines or our wrapping now need the pager */
+	if (!is_pager && fout == stdout)
+	{
+		/* scan all cells, find maximum width, compute cell_count */
+		for (i = 0, ptr = cells; *ptr; ptr++, cell_count++)
+		{
+			int			width,
+						nl_lines,
+						bytes_required;
+
+			pg_wcssize((const unsigned char *) *ptr, strlen(*ptr), encoding,
+					   &width, &nl_lines, &bytes_required);
+
+			// FIXME: should not be needed because wrapping cannot happen and newlines have been escaped.
+			/*
+			 * A row can have both wrapping and newlines that cause it to
+			 * display across multiple lines.  We check for both cases below.
+			 */
+			// if (width > 0 && width_wrap[i])
+			// {
+			// 	unsigned int extra_lines;
+
+			// 	/* don't count the first line of nl_lines - it's not "extra" */
+			// 	extra_lines = ((width - 1) / width_wrap[i]) + nl_lines - 1;
+			// 	if (extra_lines > extra_row_output_lines)
+			// 		extra_row_output_lines = extra_lines;
+			// }
+
+			// FIXME: Not needed, columns are only 1 row high because markdown is not line wrapped.
+			/* i is the current column number: increment with wrap */
+			// if (++i >= col_count)
+			// {
+			// 	i = 0;
+			// 	/* At last column of each row, add tallest column height */
+			// 	extra_output_lines += extra_row_output_lines;
+			// 	extra_row_output_lines = 0;
+			// }
+		}
+		IsPagerNeeded(cont, extra_output_lines, false, &fout, &is_pager);
+		is_local_pager = is_pager;
+	}
+
+	/* time to output */
+	if (cont->opt->start_table)
+	{
+		/* print headers */
+		if (!opt_tuples_only)
+		{
+			int			more_col_wrapping;
+			int			curr_nl_line;  // FIXME: why is this re-declared as int, instead of pointer to unsigned int?
+
+			for (i = 0; i < col_count; i++)
+				pg_wcsformat((const unsigned char *) headers[i],
+							 strlen(headers[i]), encoding,
+							 col_lineptrs[i], max_nl_lines[i]);
+
+			more_col_wrapping = col_count;
+			curr_nl_line = 0;
+			if (col_count > 0)
+				memset(header_done, false, col_count * sizeof(bool));
+			while (more_col_wrapping)
+			{
+				fputs(dformat->leftvrule, fout);
+
+				// for (i = 0; i < col_count; i++)
+				for (i = 0; i < cont->ncolumns; i++)
+				{
+					struct lineptr *this_line = col_lineptrs[i] + curr_nl_line;
+					unsigned int nbspace;
+
+					// FIXME:
+					//   what to do here? this is left/right "border", which markdown has,
+					//   but we don't need opt_border for this, because it's unconditional.
+					if (opt_border != 0 ||
+						(!format->wrap_right_border && i > 0))
+						fputs(curr_nl_line ? format->header_nl_left : " ",
+							  fout);
+
+					if (!header_done[i])
+					{
+						nbspace = width_wrap[i] - this_line->width;
+
+						/* centered */
+						fprintf(fout, "%-*s%s%-*s",
+								nbspace / 2, "", this_line->ptr, (nbspace + 1) / 2, "");
+
+						if (!(this_line + 1)->ptr)
+						{
+							more_col_wrapping--;
+							header_done[i] = 1;
+						}
+					}
+					else
+						fprintf(fout, "%*s", width_wrap[i], "");
+
+					if (format->wrap_right_border)
+						fputs(!header_done[i] ? format->header_nl_right : " ",
+							  fout);
+
+					if (col_count > 0 && i < col_count - 1)
+						fputs(dformat->midvrule, fout);
+				}
+
+				curr_nl_line++;
+
+				fputs(dformat->rightvrule, fout);
+
+				fputc('\n', fout);
+			}
+
+			// FIXME: PRINT_RULE_MIDDLE comes from opt->cont->line_style, but we could just hard-code it?
+			_print_markdown_line(col_count, width_wrap,
+								 PRINT_RULE_MIDDLE, format, fout, cont);
+		}
+	}
+
+	/* print cells, one loop per row */
+	for (i = 0, ptr = cells; *ptr; i += col_count, ptr += col_count)
+	{
+		bool		more_lines;
+
+		if (cancel_pressed)
+			break;
+
+		/*
+		 * Format each cell.
+		 */
+		for (j = 0; j < col_count; j++)
+		{
+			pg_wcsformat((const unsigned char *) ptr[j], strlen(ptr[j]), encoding,
+						 col_lineptrs[j], max_nl_lines[j]);
+			curr_nl_line[j] = 0;
+		}
+
+		memset(bytes_output, 0, col_count * sizeof(int));
+
+		/*
+		 * Each time through this loop, one display line is output. It can
+		 * either be a full value or a partial value if embedded newlines
+		 * exist or if 'format=wrapping' mode is enabled.
+		 */
+		do
+		{
+			more_lines = false;
+
+			fputs(dformat->leftvrule, fout);
+
+			/* for each column */
+			for (j = 0; j < col_count; j++)
+			{
+				/* We have a valid array element, so index it */
+				struct lineptr *this_line = &col_lineptrs[j][curr_nl_line[j]];
+				int			bytes_to_output;
+				int			chars_to_output = width_wrap[j];
+
+				/* Print left-hand wrap or newline mark */
+				if (wrap[j] == PRINT_LINE_WRAP_WRAP)
+					fputs(format->wrap_left, fout);
+				else if (wrap[j] == PRINT_LINE_WRAP_NEWLINE)
+					fputs(format->nl_left, fout);
+				else
+					fputc(' ', fout);
+
+				if (!this_line->ptr)
+				{
+					/* Past newline lines so just pad for other columns */
+					fprintf(fout, "%*s", chars_to_output, "");
+				}
+				else
+				{
+					/* Get strlen() of the characters up to width_wrap */
+					bytes_to_output =
+						strlen_max_width(this_line->ptr + bytes_output[j],
+										 &chars_to_output, encoding);
+
+					/*
+					 * If we exceeded width_wrap, it means the display width
+					 * of a single character was wider than our target width.
+					 * In that case, we have to pretend we are only printing
+					 * the target display width and make the best of it.
+					 */
+					if (chars_to_output > width_wrap[j])
+						chars_to_output = width_wrap[j];
+
+					if (cont->aligns[j] == 'r') /* Right aligned cell */
+					{
+						/* spaces first */
+						fprintf(fout, "%*s", width_wrap[j] - chars_to_output, "");
+						fwrite((char *) (this_line->ptr + bytes_output[j]),
+							   1, bytes_to_output, fout);
+					}
+					else		/* Left aligned cell */
+					{
+						/* spaces second */
+						fwrite((char *) (this_line->ptr + bytes_output[j]),
+							   1, bytes_to_output, fout);
+					}
+
+					bytes_output[j] += bytes_to_output;
+
+					/* Do we have more text to wrap? */
+					if (*(this_line->ptr + bytes_output[j]) != '\0')
+						more_lines = true;
+					else
+					{
+						/* Advance to next newline line */
+						curr_nl_line[j]++;
+						if (col_lineptrs[j][curr_nl_line[j]].ptr != NULL)
+							more_lines = true;
+						bytes_output[j] = 0;
+					}
+				}
+
+				/* Determine next line's wrap status for this column */
+				wrap[j] = PRINT_LINE_WRAP_NONE;
+				if (col_lineptrs[j][curr_nl_line[j]].ptr != NULL)
+				{
+					if (bytes_output[j] != 0)
+						wrap[j] = PRINT_LINE_WRAP_WRAP;
+					else if (curr_nl_line[j] != 0)
+						wrap[j] = PRINT_LINE_WRAP_NEWLINE;
+				}
+
+				/*
+				 * If left-aligned, pad out remaining space if needed (not
+				 * last column, and/or wrap marks required).
+				 */
+				if (cont->aligns[j] != 'r') /* Left aligned cell */
+				{
+					fprintf(fout, "%*s",
+							width_wrap[j] - chars_to_output, "");
+				}
+
+				/* Print right-hand wrap or newline mark */
+				if (wrap[j] == PRINT_LINE_WRAP_WRAP)
+					fputs(format->wrap_right, fout);
+				else if (wrap[j] == PRINT_LINE_WRAP_NEWLINE)
+					fputs(format->nl_right, fout);
+				else
+					fputc(' ', fout);
+
+				/* Print column divider, if not the last column */
+				if (col_count > 0 && j < col_count - 1)
+				{
+					if (wrap[j + 1] == PRINT_LINE_WRAP_WRAP)
+						fputs(format->midvrule_wrap, fout);
+					else if (wrap[j + 1] == PRINT_LINE_WRAP_NEWLINE)
+						fputs(format->midvrule_nl, fout);
+					else if (col_lineptrs[j + 1][curr_nl_line[j + 1]].ptr == NULL)
+						fputs(format->midvrule_blank, fout);
+					else
+						fputs(dformat->midvrule, fout);
+				}
+			}
+
+			/* end-of-row border */
+			fputs(dformat->rightvrule, fout);
+
+			fputc('\n', fout);
+		} while (more_lines);
+	}
+
+	if (cont->opt->stop_table)
+	{
+		printTableFooter *footers = footers_with_default(cont);
+
+		// FIXME: Commented out: in markdown there is no bottom border (PRINT_RULE_BOTTOM)
+		// if (opt_border == 2 && !cancel_pressed)
+		// 	_print_horizontal_line(col_count, width_wrap, opt_border,
+		// 						   PRINT_RULE_BOTTOM, format, fout);
+
+		/* print footers */
+		if (footers && !opt_tuples_only && !cancel_pressed)
+		{
+			printTableFooter *f;
+
+			for (f = footers; f; f = f->next)
+				fprintf(fout, "%s\n", f->data);
+		}
+
+		fputc('\n', fout);
+	}
+}
 
 static void
 print_aligned_vertical_line(const printTableOpt *topt,
@@ -3657,6 +4161,28 @@ printTable(const printTableContent *cont,
 			else
 				print_aligned_text(cont, fout, is_pager);
 			break;
+		case PRINT_MARKDOWN:
+            // FIXME: it would be helpful if
+            // cont->opt->line_style(printTextFormat)->lrule(printTextLineRule) 
+            //
+            // for some reason, cont->opt->line_style = NULL.  is that always true?  why does it
+            // exist?
+            //
+            // we could override it here.. or at least override the ->lrule
+            //
+            // set it on the global PsqlSettings `pset->popt`?  no because, the place do this would
+            // probably be when the backslash command is executed, i.e., `\pset format=markdown`, and then it would need track
+            // state -- the current line-style when changed to `markdown` and restored when changed
+            // back from `markdown` to the original, or to something else.
+            //
+            // what about is_pager?  why doesn't print_csv_* or others use it?
+            // can we make this `print_aligned_[text|vertical]`() if options are setup correctly?
+			print_markdown_text(cont, fout, is_pager);
+////		if (cont->opt->expanded == 1)
+////			print_csv_vertical(cont, fout);
+////		else
+////			print_csv_text(cont, fout);
+			break;
 		case PRINT_CSV:
 			if (cont->opt->expanded == 1)
 				print_csv_vertical(cont, fout);
@@ -3850,6 +4376,8 @@ get_line_style(const printTableOpt *opt)
 	 */
 	if (opt->line_style != NULL)
 		return opt->line_style;
+    else if (opt->format == PRINT_MARKDOWN)
+        return &pg_markdownformat;
 	else
 		return &pg_asciiformat;
 }
